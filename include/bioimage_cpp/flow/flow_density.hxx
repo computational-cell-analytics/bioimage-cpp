@@ -324,11 +324,10 @@ BIOIMAGE_FORCE_INLINE void trace_particle(
     [[maybe_unused]] std::size_t executed_steps = 0;
     [[maybe_unused]] int exit_reason = ActiveTraceStats::MaxIter;
 
-    // When restricting to the mask, only in-mask (hence in-bounds) endpoints are
-    // ever committed and the seed is an in-bounds integer voxel, so `position`
-    // is already inside the domain at the start of every step and the
-    // start-of-step clip is redundant. Without mask restriction an endpoint may
-    // leave the domain and must be clipped back before the next sample.
+    // Every committed endpoint is clipped to the domain and the seed is an
+    // in-bounds integer voxel when restricting to the mask, so `position` is
+    // already inside the domain at the start of every step. Only the
+    // unrestricted tracer clips its start position defensively.
     if constexpr (!RestrictToMask) {
         clip(position);
     }
@@ -370,18 +369,22 @@ BIOIMAGE_FORCE_INLINE void trace_particle(
             proposed[axis] += dt * step[axis];
         }
 
+        // The array border is not a mask border: an endpoint that leaves the
+        // domain is clipped back onto it, so the particle keeps sliding along
+        // the border face. Without this, the particles of an object that is
+        // cut by the border and whose flow converges outside the array would
+        // stop wherever they first reach the border and never accumulate.
+        clip(proposed);
         if constexpr (RestrictToMask) {
-            // A particle whose proposed endpoint leaves the foreground is frozen
-            // at its last in-mask position (only the endpoint is mask-tested,
-            // not the RK2 midpoint).
+            // A particle whose (clipped) endpoint leaves the foreground is
+            // frozen at its last in-mask position (only the endpoint is
+            // mask-tested, not the RK2 midpoint).
             if (!position_is_in_mask<D>(proposed, grid, mask)) {
                 if constexpr (ActiveTraceStats::enabled) {
                     exit_reason = ActiveTraceStats::LeftMask;
                 }
                 break;
             }
-        } else {
-            clip(proposed);
         }
         position = proposed;
     }
@@ -482,6 +485,8 @@ BIOIMAGE_FORCE_INLINE void trace_particle_block(
                 proposed[axis] += dt * step[axis];
             }
 
+            // See trace_particle: the array border clips, only the mask freezes.
+            clip(proposed);
             if constexpr (RestrictToMask) {
                 if (!position_is_in_mask<D>(proposed, grid, mask)) {
                     alive[k] = false;
@@ -490,8 +495,6 @@ BIOIMAGE_FORCE_INLINE void trace_particle_block(
                     }
                     continue;
                 }
-            } else {
-                clip(proposed);
             }
             pos[k] = proposed;
         }

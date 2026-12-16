@@ -81,7 +81,11 @@ def compute_flow_density(
         iterations).
     restrict_to_mask:
         When ``True``, particles that step outside the foreground mask are
-        frozen at their last in-mask position.
+        frozen at their last in-mask position. The border of the array is not
+        a mask border: a step that leaves the array is clipped back onto it,
+        so the particles of an object that is cut by the border slide along
+        the border face towards the point closest to their convergence point
+        instead of stopping where they first reach the border.
     sigma:
         Optional Gaussian smoothing sigma applied to the density after
         tracing.

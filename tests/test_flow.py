@@ -168,6 +168,50 @@ def test_restrict_to_mask_freezes_at_last_valid_position(method):
     np.testing.assert_array_equal(density, expected)
 
 
+@pytest.mark.parametrize("method", ["euler", "rk2"])
+def test_restrict_to_mask_slides_along_the_array_border(method):
+    # A foreground object that is cut by the left border, with its convergence
+    # point 3 px outside of the array. The array border is not a mask border,
+    # so the particles slide along column 0 to the row of the convergence point
+    # instead of stopping where they first reach the border.
+    shape = (21, 12)
+    yy, xx = np.mgrid[: shape[0], : shape[1]].astype(np.float32)
+    flow = np.stack([10.0 - yy, -3.0 - xx]) * 0.25
+    mask = np.ones(shape, dtype=bool)
+
+    density = bic.flow.compute_flow_density(
+        flow, mask, n_iter=200, dt=0.5, tol=0.0, method=method, restrict_to_mask=True
+    )
+
+    assert density.sum() == mask.sum()
+    assert density[10, 0] == mask.sum()
+
+
+def test_restrict_to_mask_still_freezes_at_the_mask_on_the_array_border():
+    # Sliding along the border must not carry a particle across background: the
+    # two objects on the left border stay separate although both flow towards
+    # the same point outside of the array.
+    shape = (21, 12)
+    yy, xx = np.mgrid[: shape[0], : shape[1]].astype(np.float32)
+    flow = np.stack([10.0 - yy, -3.0 - xx]) * 0.25
+    mask = np.ones(shape, dtype=bool)
+    mask[9:12] = False
+
+    density = bic.flow.compute_flow_density(
+        flow, mask, n_iter=200, dt=0.5, tol=0.0, method="rk2", restrict_to_mask=True
+    )
+
+    assert (density[~mask] == 0).all()
+    assert density[:9].sum() == mask[:9].sum()
+    assert density[12:].sum() == mask[12:].sum()
+    # Each object collects on its row next to the gap, mostly on the border
+    # column; the particles that reach the gap before the border freeze there.
+    assert density[8].sum() == mask[:9].sum()
+    assert density[12].sum() == mask[12:].sum()
+    assert density[8, 0] > 0.5 * mask[:9].sum()
+    assert density[12, 0] > 0.5 * mask[12:].sum()
+
+
 def test_rk2_midpoint_cell_crossing_is_exact():
     # Constant flow of 3 px along x: the RK2 midpoint always lands outside the
     # interpolation cell of the current position, while the constant flow keeps
