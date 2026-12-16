@@ -296,7 +296,7 @@ BIOIMAGE_FORCE_INLINE int step_packed(
 ) {
     // The junk lane of the first sample is neutralised by the midpoint clip
     // (upper bound 0 in unused lanes); the second sample is masked explicitly
-    // because it feeds the convergence test, the bounds test and the position.
+    // because it feeds the convergence test, the border clip and the position.
     __m128 step = sample_packed(g, pos);
     __m128 mid = _mm_fmadd_ps(c.half_dt, step, pos);
     mid = _mm_min_ps(_mm_max_ps(mid, c.zero), g.upper_f);
@@ -310,14 +310,13 @@ BIOIMAGE_FORCE_INLINE int step_packed(
         return ActiveTraceStats::Converged;
     }
 
-    const __m128 proposed = _mm_add_ps(pos, disp);
-    const __m128 outside =
-        _mm_or_ps(_mm_cmplt_ps(proposed, c.zero), _mm_cmpgt_ps(proposed, g.upper_f));
-    if (_mm_movemask_ps(outside) != 0) {
-        return ActiveTraceStats::LeftMask;
-    }
-    // Round half up to the mask voxel (proposed is in-bounds and nonnegative
-    // here, so the truncating conversion equals floor(x + 0.5)).
+    // The array border is not a mask border: an endpoint that leaves the
+    // domain is clipped back onto it (see the scalar trace_particle), so the
+    // particle keeps sliding along the border face.
+    const __m128 proposed =
+        _mm_min_ps(_mm_max_ps(_mm_add_ps(pos, disp), c.zero), g.upper_f);
+    // Round half up to the mask voxel (proposed is clipped, hence in-bounds
+    // and nonnegative, so the truncating conversion equals floor(x + 0.5)).
     const __m128i rounded = _mm_cvttps_epi32(_mm_add_ps(proposed, c.half));
     int flat = _mm_cvtsi128_si32(rounded) * g.mstride[0] + _mm_extract_epi32(rounded, 1) * g.mstride[1];
     if constexpr (D == 3) {

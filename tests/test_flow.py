@@ -168,8 +168,9 @@ def test_restrict_to_mask_freezes_at_last_valid_position(method):
     np.testing.assert_array_equal(density, expected)
 
 
-@pytest.mark.parametrize("method", ["euler", "rk2"])
-def test_restrict_to_mask_slides_along_the_array_border(method):
+# tol > 0 with rk2 selects the SIMD kernels where they exist, tol == 0 the scalar one.
+@pytest.mark.parametrize("method,tol", [("euler", 0.0), ("rk2", 0.0), ("rk2", 0.005)])
+def test_restrict_to_mask_slides_along_the_array_border(method, tol):
     # A foreground object that is cut by the left border, with its convergence
     # point 3 px outside of the array. The array border is not a mask border,
     # so the particles slide along column 0 to the row of the convergence point
@@ -180,14 +181,15 @@ def test_restrict_to_mask_slides_along_the_array_border(method):
     mask = np.ones(shape, dtype=bool)
 
     density = bic.flow.compute_flow_density(
-        flow, mask, n_iter=200, dt=0.5, tol=0.0, method=method, restrict_to_mask=True
+        flow, mask, n_iter=200, dt=0.5, tol=tol, method=method, restrict_to_mask=True
     )
 
     assert density.sum() == mask.sum()
     assert density[10, 0] == mask.sum()
 
 
-def test_restrict_to_mask_still_freezes_at_the_mask_on_the_array_border():
+@pytest.mark.parametrize("tol", [0.0, 0.005])
+def test_restrict_to_mask_still_freezes_at_the_mask_on_the_array_border(tol):
     # Sliding along the border must not carry a particle across background: the
     # two objects on the left border stay separate although both flow towards
     # the same point outside of the array.
@@ -198,7 +200,7 @@ def test_restrict_to_mask_still_freezes_at_the_mask_on_the_array_border():
     mask[9:12] = False
 
     density = bic.flow.compute_flow_density(
-        flow, mask, n_iter=200, dt=0.5, tol=0.0, method="rk2", restrict_to_mask=True
+        flow, mask, n_iter=200, dt=0.5, tol=tol, method="rk2", restrict_to_mask=True
     )
 
     assert (density[~mask] == 0).all()

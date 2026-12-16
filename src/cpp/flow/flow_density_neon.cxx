@@ -280,12 +280,10 @@ BIOIMAGE_FORCE_INLINE int step_packed(
     }
 
     // Fused, because clang fuses `proposed += dt * step` in the scalar kernel.
-    const float32x4_t proposed = vfmaq_f32(pos, c.dt, step);
-    const uint32x4_t outside = vorrq_u32(vcltq_f32(proposed, c.zero), vcgtq_f32(proposed, g.upper_f));
-    if (any_lane(outside)) {
-        return ActiveTraceStats::LeftMask;
-    }
-    // Round half up to the mask voxel. Truncation equals floor because proposed >= 0.
+    // The array border is not a mask border: an endpoint that leaves the domain is clipped back
+    // onto it (see the scalar trace_particle), so the particle keeps sliding along the border face.
+    const float32x4_t proposed = vminnmq_f32(vmaxnmq_f32(vfmaq_f32(pos, c.dt, step), c.zero), g.upper_f);
+    // Round half up to the mask voxel. Truncation equals floor because proposed is clipped to >= 0.
     const int32x4_t rounded = vcvtq_s32_f32(vaddq_f32(proposed, c.half));
     int flat = vgetq_lane_s32(rounded, 0) * g.mstride[0] + vgetq_lane_s32(rounded, 1) * g.mstride[1];
     if constexpr (D == 3) {
