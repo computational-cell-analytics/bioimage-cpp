@@ -214,6 +214,34 @@ def test_restrict_to_mask_still_freezes_at_the_mask_on_the_array_border(tol):
     assert density[12, 0] > 0.5 * mask[12:].sum()
 
 
+@pytest.mark.parametrize("shape", [(6, 7), (4, 5, 6)])
+@pytest.mark.parametrize("tol", [0.0, 0.005])
+@pytest.mark.parametrize("restrict_to_mask", [True, False])
+@pytest.mark.parametrize("force_scalar", [False, True])
+def test_huge_finite_flow_does_not_read_out_of_bounds(
+    monkeypatch, shape, tol, restrict_to_mask, force_scalar
+):
+    # Finite flow values next to their negation overflow to inf in the
+    # interpolation, and 0 * inf gives NaN. A NaN position must be clipped like
+    # any other position and never reach an integer index.
+    if force_scalar:
+        monkeypatch.setenv("BIOIMAGE_CPP_FLOW_FORCE_SCALAR", "1")
+    else:
+        monkeypatch.delenv("BIOIMAGE_CPP_FLOW_FORCE_SCALAR", raising=False)
+    ndim = len(shape)
+    checkerboard = np.indices(shape).sum(axis=0) % 2
+    flow = np.where(checkerboard, 3e38, -3e38).astype(np.float32)
+    flow = np.ascontiguousarray(np.broadcast_to(flow, (ndim,) + shape))
+    mask = np.ones(shape, dtype=bool)
+
+    density = bic.flow.compute_flow_density(
+        flow, mask, n_iter=5, dt=1.0, tol=tol, method="rk2",
+        restrict_to_mask=restrict_to_mask,
+    )
+
+    assert density.sum() == mask.sum()
+
+
 def test_rk2_midpoint_cell_crossing_is_exact():
     # Constant flow of 3 px along x: the RK2 midpoint always lands outside the
     # interpolation cell of the current position, while the constant flow keeps
