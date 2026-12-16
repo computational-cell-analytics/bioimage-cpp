@@ -279,15 +279,18 @@ def test_rk2_large_flow_multithreaded_matches_single_threaded():
 
 
 def test_rk2_mixed_lifetimes_thread_equality():
-    # 65 foreground particles (not divisible by 2/3/4) with strongly divergent
-    # lifetimes: zero-flow columns converge on the first step while drift
-    # columns run until frozen at the mask border. Different thread counts
-    # split the particle range differently, so equality across them exercises
-    # the lockstep block/remainder boundaries of the interleaved RK2 tracer.
+    # 61 foreground particles (not divisible by 2/3/4) with strongly divergent
+    # lifetimes: zero-flow columns converge on the first step, the drift
+    # particles of column 11 in rows 1-4 freeze after a few steps at the masked
+    # last column, and the other drift particles converge after about a dozen
+    # steps. Different thread counts split the particle range differently, so
+    # equality across them exercises the lockstep block/remainder boundaries of
+    # the interleaved RK2 tracers.
     shape = (5, 13)
     flow = np.zeros((2,) + shape, dtype=np.float32)
     flow[1, :, 1::2] = 2.0
     mask = np.ones(shape, dtype=bool)
+    mask[1:, -1] = False
     kwargs = dict(n_iter=50, dt=0.2, tol=0.005, method="rk2", restrict_to_mask=True)
 
     results = [
@@ -299,7 +302,9 @@ def test_rk2_mixed_lifetimes_thread_equality():
     # restrict_to_mask freezes particles instead of dropping them
     assert results[0].sum() == mask.sum()
     # zero-flow columns converge in place and keep their particle
-    assert (results[0][:, 0::2] >= 1.0).all()
+    assert (results[0][:, 0::2][mask[:, 0::2]] >= 1.0).all()
+    # the drift particles of column 11 freeze in front of the masked column
+    assert (results[0][1:, 11] == 1.0).all()
 
 
 def test_flow_rejects_non_finite_values():

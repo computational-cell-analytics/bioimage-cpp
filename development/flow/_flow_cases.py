@@ -80,6 +80,17 @@ def load_fixture(ndim: int, timeout: float = 60.0) -> tuple[np.ndarray, np.ndarr
     return flow, mask
 
 
+def load_border_fixture(ndim: int) -> tuple[np.ndarray, np.ndarray]:
+    """Central window of the registered fixture (a sixth cut from every face).
+
+    The crop cuts many objects, so their flow points out of the array, as in
+    tiled processing. This stresses the border clip of the tracers.
+    """
+    flow, mask = load_fixture(ndim)
+    window = tuple(slice(n // 6, n - n // 6) for n in mask.shape)
+    return np.ascontiguousarray(flow[(slice(None),) + window]), np.ascontiguousarray(mask[window])
+
+
 def _stripes(n_orbiter_columns_of_4: int) -> tuple[np.ndarray, np.ndarray]:
     from benchmark_interleave import SHAPE_3D, _stripe_flow
 
@@ -108,6 +119,8 @@ def _random2d(scale: float) -> tuple[np.ndarray, np.ndarray]:
 CASES: dict[str, Callable[[], tuple[np.ndarray, np.ndarray]]] = {
     "fixture3d": lambda: load_fixture(3),
     "fixture2d": lambda: load_fixture(2),
+    "border3d": lambda: load_border_fixture(3),
+    "border2d": lambda: load_border_fixture(2),
     "stripes1": lambda: _stripes(1),
     "stripes3": lambda: _stripes(3),
     "random1": lambda: _random3d(1.0),
@@ -120,6 +133,7 @@ CASES: dict[str, Callable[[], tuple[np.ndarray, np.ndarray]]] = {
 
 FIXTURE_CASES = ("fixture3d", "fixture2d")
 ADVERSARIAL_CASES = (
+    "border3d", "border2d",
     "stripes1", "stripes3", "random1", "random10",
     "sweep5", "sweep20", "sweep40", "sweep2d10",
 )
