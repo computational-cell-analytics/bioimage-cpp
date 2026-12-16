@@ -241,6 +241,23 @@ BIOIMAGE_FORCE_INLINE void sample_flow(
     }
 }
 
+// Clip `p` to [0, shape-1] per axis. NaN maps to 0, as in the SIMD kernels
+// (maxps / vmaxnmq): finite flow near FLT_MAX can overflow to NaN in the
+// interpolation, and a NaN coordinate must never reach an integer cast.
+template <std::size_t D>
+BIOIMAGE_FORCE_INLINE void clip_to_domain(std::array<float, D> &p, const GridLayout<D> &grid) {
+    for (std::size_t axis = 0; axis < D; ++axis) {
+        if (!(p[axis] >= 0.0f)) {
+            p[axis] = 0.0f;
+        } else if (p[axis] > grid.upper[axis]) {
+            p[axis] = grid.upper[axis];
+        }
+    }
+}
+
+// Precondition: 0 <= position[axis] <= shape[axis]-1 for every axis. The
+// tracers guarantee this for every committed and final position: seeds are
+// in-bounds voxels and every endpoint is clipped to the domain.
 template <std::size_t D>
 BIOIMAGE_FORCE_INLINE std::ptrdiff_t round_to_flat_index(
     const std::array<float, D> &position,
@@ -248,35 +265,15 @@ BIOIMAGE_FORCE_INLINE std::ptrdiff_t round_to_flat_index(
 ) {
     std::ptrdiff_t flat = 0;
     for (std::size_t axis = 0; axis < D; ++axis) {
-        float clipped = position[axis];
-        if (clipped < 0.0f) {
-            clipped = 0.0f;
-        } else if (clipped > grid.upper[axis]) {
-            clipped = grid.upper[axis];
-        }
         // Round half up, matching the nearest-neighbor convention in
-        // transformation/affine.hxx and segmentation/watershed.hxx. clipped is
-        // nonnegative, so (clipped + 0.5f) >= 0 and the truncating cast equals
-        // std::floor(clipped + 0.5f) exactly, while avoiding the comparatively
+        // transformation/affine.hxx and segmentation/watershed.hxx. The
+        // position is nonnegative, so the truncating cast equals
+        // std::floor(position + 0.5f) exactly, while avoiding the comparatively
         // expensive inlined floor on the portable (non-SSE4.1) wheel build.
-        const auto coord = static_cast<std::ptrdiff_t>(clipped + 0.5f);
+        const auto coord = static_cast<std::ptrdiff_t>(position[axis] + 0.5f);
         flat += coord * grid.strides[axis];
     }
     return flat;
-}
-
-template <std::size_t D>
-BIOIMAGE_FORCE_INLINE bool position_is_in_mask(
-    const std::array<float, D> &position,
-    const GridLayout<D> &grid,
-    const std::uint8_t *mask
-) {
-    for (std::size_t axis = 0; axis < D; ++axis) {
-        if (position[axis] < 0.0f || position[axis] > grid.upper[axis]) {
-            return false;
-        }
-    }
-    return mask[round_to_flat_index(position, grid)] != 0;
 }
 
 } // namespace detail
@@ -312,25 +309,15 @@ BIOIMAGE_FORCE_INLINE void trace_particle(
     const float tol,
     ActiveTraceStats &stats
 ) {
-    const auto clip = [&grid](std::array<float, D> &p) {
-        for (std::size_t axis = 0; axis < D; ++axis) {
-            if (p[axis] < 0.0f) {
-                p[axis] = 0.0f;
-            } else if (p[axis] > grid.upper[axis]) {
-                p[axis] = grid.upper[axis];
-            }
-        }
-    };
     [[maybe_unused]] std::size_t executed_steps = 0;
     [[maybe_unused]] int exit_reason = ActiveTraceStats::MaxIter;
 
-    // When restricting to the mask, only in-mask (hence in-bounds) endpoints are
-    // ever committed and the seed is an in-bounds integer voxel, so `position`
-    // is already inside the domain at the start of every step and the
-    // start-of-step clip is redundant. Without mask restriction an endpoint may
-    // leave the domain and must be clipped back before the next sample.
+    // Every committed endpoint is clipped to the domain and the seed is an
+    // in-bounds integer voxel when restricting to the mask, so `position` is
+    // already inside the domain at the start of every step. Only the
+    // unrestricted tracer clips its start position defensively.
     if constexpr (!RestrictToMask) {
-        clip(position);
+        clip_to_domain<D>(position, grid);
     }
 
     for (std::size_t iter = 0; iter < n_iter; ++iter) {
@@ -345,7 +332,7 @@ BIOIMAGE_FORCE_INLINE void trace_particle(
             for (std::size_t axis = 0; axis < D; ++axis) {
                 mid[axis] = position[axis] + 0.5f * dt * step[axis];
             }
-            clip(mid);
+            clip_to_domain<D>(mid, grid);
             sample_flow<D>(channels, mid, grid, step);
         }
 
@@ -370,18 +357,22 @@ BIOIMAGE_FORCE_INLINE void trace_particle(
             proposed[axis] += dt * step[axis];
         }
 
+        // The array border is not a mask border: an endpoint that leaves the
+        // domain is clipped back onto it, so the particle keeps sliding along
+        // the border face. Without this, the particles of an object that is
+        // cut by the border and whose flow converges outside the array would
+        // stop wherever they first reach the border and never accumulate.
+        clip_to_domain<D>(proposed, grid);
         if constexpr (RestrictToMask) {
-            // A particle whose proposed endpoint leaves the foreground is frozen
-            // at its last in-mask position (only the endpoint is mask-tested,
-            // not the RK2 midpoint).
-            if (!position_is_in_mask<D>(proposed, grid, mask)) {
+            // A particle whose (clipped) endpoint leaves the foreground is
+            // frozen at its last in-mask position (only the endpoint is
+            // mask-tested, not the RK2 midpoint).
+            if (mask[round_to_flat_index<D>(proposed, grid)] == 0) {
                 if constexpr (ActiveTraceStats::enabled) {
                     exit_reason = ActiveTraceStats::LeftMask;
                 }
                 break;
             }
-        } else {
-            clip(proposed);
         }
         position = proposed;
     }
@@ -417,16 +408,6 @@ BIOIMAGE_FORCE_INLINE void trace_particle_block(
         lane_exit.fill(ActiveTraceStats::MaxIter);
     }
 
-    const auto clip = [&grid](std::array<float, D> &p) {
-        for (std::size_t axis = 0; axis < D; ++axis) {
-            if (p[axis] < 0.0f) {
-                p[axis] = 0.0f;
-            } else if (p[axis] > grid.upper[axis]) {
-                p[axis] = grid.upper[axis];
-            }
-        }
-    };
-
     // Local copies keep the lane state in registers across the group loop.
     std::array<std::array<float, D>, K> pos;
     std::array<bool, K> alive;
@@ -436,7 +417,7 @@ BIOIMAGE_FORCE_INLINE void trace_particle_block(
     }
     if constexpr (!RestrictToMask) {
         for (std::size_t k = 0; k < K; ++k) {
-            clip(pos[k]);
+            clip_to_domain<D>(pos[k], grid);
         }
     }
 
@@ -456,7 +437,7 @@ BIOIMAGE_FORCE_INLINE void trace_particle_block(
                 for (std::size_t axis = 0; axis < D; ++axis) {
                     mid[axis] = pos[k][axis] + 0.5f * dt * step[axis];
                 }
-                clip(mid);
+                clip_to_domain<D>(mid, grid);
                 sample_flow<D>(channels, mid, grid, step);
             }
 
@@ -482,16 +463,16 @@ BIOIMAGE_FORCE_INLINE void trace_particle_block(
                 proposed[axis] += dt * step[axis];
             }
 
+            // See trace_particle: the array border clips, only the mask freezes.
+            clip_to_domain<D>(proposed, grid);
             if constexpr (RestrictToMask) {
-                if (!position_is_in_mask<D>(proposed, grid, mask)) {
+                if (mask[round_to_flat_index<D>(proposed, grid)] == 0) {
                     alive[k] = false;
                     if constexpr (ActiveTraceStats::enabled) {
                         lane_exit[k] = ActiveTraceStats::LeftMask;
                     }
                     continue;
                 }
-            } else {
-                clip(proposed);
             }
             pos[k] = proposed;
         }

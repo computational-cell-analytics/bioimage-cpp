@@ -168,6 +168,80 @@ def test_restrict_to_mask_freezes_at_last_valid_position(method):
     np.testing.assert_array_equal(density, expected)
 
 
+# tol > 0 with rk2 selects the SIMD kernels where they exist, tol == 0 the scalar one.
+@pytest.mark.parametrize("method,tol", [("euler", 0.0), ("rk2", 0.0), ("rk2", 0.005)])
+def test_restrict_to_mask_slides_along_the_array_border(method, tol):
+    # A foreground object that is cut by the left border, with its convergence
+    # point 3 px outside of the array. The array border is not a mask border,
+    # so the particles slide along column 0 to the row of the convergence point
+    # instead of stopping where they first reach the border.
+    shape = (21, 12)
+    yy, xx = np.mgrid[: shape[0], : shape[1]].astype(np.float32)
+    flow = np.stack([10.0 - yy, -3.0 - xx]) * 0.25
+    mask = np.ones(shape, dtype=bool)
+
+    density = bic.flow.compute_flow_density(
+        flow, mask, n_iter=200, dt=0.5, tol=tol, method=method, restrict_to_mask=True
+    )
+
+    assert density.sum() == mask.sum()
+    assert density[10, 0] == mask.sum()
+
+
+@pytest.mark.parametrize("tol", [0.0, 0.005])
+def test_restrict_to_mask_still_freezes_at_the_mask_on_the_array_border(tol):
+    # Sliding along the border must not carry a particle across background: the
+    # two objects on the left border stay separate although both flow towards
+    # the same point outside of the array.
+    shape = (21, 12)
+    yy, xx = np.mgrid[: shape[0], : shape[1]].astype(np.float32)
+    flow = np.stack([10.0 - yy, -3.0 - xx]) * 0.25
+    mask = np.ones(shape, dtype=bool)
+    mask[9:12] = False
+
+    density = bic.flow.compute_flow_density(
+        flow, mask, n_iter=200, dt=0.5, tol=tol, method="rk2", restrict_to_mask=True
+    )
+
+    assert (density[~mask] == 0).all()
+    assert density[:9].sum() == mask[:9].sum()
+    assert density[12:].sum() == mask[12:].sum()
+    # Each object collects on its row next to the gap, mostly on the border
+    # column; the particles that reach the gap before the border freeze there.
+    assert density[8].sum() == mask[:9].sum()
+    assert density[12].sum() == mask[12:].sum()
+    assert density[8, 0] > 0.5 * mask[:9].sum()
+    assert density[12, 0] > 0.5 * mask[12:].sum()
+
+
+@pytest.mark.parametrize("shape", [(6, 7), (4, 5, 6)])
+@pytest.mark.parametrize("tol", [0.0, 0.005])
+@pytest.mark.parametrize("restrict_to_mask", [True, False])
+@pytest.mark.parametrize("force_scalar", [False, True])
+def test_huge_finite_flow_does_not_read_out_of_bounds(
+    monkeypatch, shape, tol, restrict_to_mask, force_scalar
+):
+    # Finite flow values next to their negation overflow to inf in the
+    # interpolation, and 0 * inf gives NaN. A NaN position must be clipped like
+    # any other position and never reach an integer index.
+    if force_scalar:
+        monkeypatch.setenv("BIOIMAGE_CPP_FLOW_FORCE_SCALAR", "1")
+    else:
+        monkeypatch.delenv("BIOIMAGE_CPP_FLOW_FORCE_SCALAR", raising=False)
+    ndim = len(shape)
+    checkerboard = np.indices(shape).sum(axis=0) % 2
+    flow = np.where(checkerboard, 3e38, -3e38).astype(np.float32)
+    flow = np.ascontiguousarray(np.broadcast_to(flow, (ndim,) + shape))
+    mask = np.ones(shape, dtype=bool)
+
+    density = bic.flow.compute_flow_density(
+        flow, mask, n_iter=5, dt=1.0, tol=tol, method="rk2",
+        restrict_to_mask=restrict_to_mask,
+    )
+
+    assert density.sum() == mask.sum()
+
+
 def test_rk2_midpoint_cell_crossing_is_exact():
     # Constant flow of 3 px along x: the RK2 midpoint always lands outside the
     # interpolation cell of the current position, while the constant flow keeps
@@ -205,15 +279,18 @@ def test_rk2_large_flow_multithreaded_matches_single_threaded():
 
 
 def test_rk2_mixed_lifetimes_thread_equality():
-    # 65 foreground particles (not divisible by 2/3/4) with strongly divergent
-    # lifetimes: zero-flow columns converge on the first step while drift
-    # columns run until frozen at the mask border. Different thread counts
-    # split the particle range differently, so equality across them exercises
-    # the lockstep block/remainder boundaries of the interleaved RK2 tracer.
+    # 61 foreground particles (not divisible by 2/3/4) with strongly divergent
+    # lifetimes: zero-flow columns converge on the first step, the drift
+    # particles of column 11 in rows 1-4 freeze after a few steps at the masked
+    # last column, and the other drift particles converge after about a dozen
+    # steps. Different thread counts split the particle range differently, so
+    # equality across them exercises the lockstep block/remainder boundaries of
+    # the interleaved RK2 tracers.
     shape = (5, 13)
     flow = np.zeros((2,) + shape, dtype=np.float32)
     flow[1, :, 1::2] = 2.0
     mask = np.ones(shape, dtype=bool)
+    mask[1:, -1] = False
     kwargs = dict(n_iter=50, dt=0.2, tol=0.005, method="rk2", restrict_to_mask=True)
 
     results = [
@@ -225,7 +302,9 @@ def test_rk2_mixed_lifetimes_thread_equality():
     # restrict_to_mask freezes particles instead of dropping them
     assert results[0].sum() == mask.sum()
     # zero-flow columns converge in place and keep their particle
-    assert (results[0][:, 0::2] >= 1.0).all()
+    assert (results[0][:, 0::2][mask[:, 0::2]] >= 1.0).all()
+    # the drift particles of column 11 freeze in front of the masked column
+    assert (results[0][1:, 11] == 1.0).all()
 
 
 def test_flow_rejects_non_finite_values():
