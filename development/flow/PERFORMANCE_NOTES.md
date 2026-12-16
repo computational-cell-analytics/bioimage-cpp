@@ -69,7 +69,9 @@ In rough order of when they landed:
    embarrassingly parallel; the final density scatter stays single-threaded
    (`<1 %` of time per the profile). Determinism preserved.
 2. **Convergence-based early exit** (`tol` parameter) — freeze a particle once
-   `max_axis(|dt·step|) < tol`.
+   `max_axis(|dt·step|) < tol`. The test uses the step before the border clip,
+   so a particle pushed against the array border by outward flow runs all
+   `n_iter` steps (see "Convergence at the array border" below).
 3. **Mask-restricted tracing** (`restrict_to_mask` parameter) — a particle whose
    proposed endpoint rounds to a background voxel freezes in place. Combined with
    (2) it sheds slow trajectories that would otherwise run the full `n_iter`.
@@ -99,8 +101,8 @@ table and the iteration-major loop (with its per-iteration alive scan) with:
    dispatching to `trace_particle<D, RK2, Conv, Restrict>`. Hoists the per-step
    branches on these flags out of the innermost loop. When `restrict_to_mask` is
    set, the specialization also drops the start-of-step clip, which is provably
-   redundant there (committed endpoints already passed the in-bounds mask test,
-   and the seed is an in-bounds integer voxel).
+   redundant there (every committed endpoint is clipped to the domain, and the
+   seed is an in-bounds integer voxel).
 
 10. **Runtime-dispatched FMA specialization** for the common default mode
     `(RK2, convergence, restrict_to_mask)`. On supported x86 CPUs the extension
@@ -351,7 +353,8 @@ runs a **packed-channel kernel** in `src/cpp/flow/flow_density_fma.cxx`:
   (151 MB on the 3D fixture) and a pack pass of ~16 ms at 1T / ~10 ms at 2T.
 - The particle position is one 4-lane register `[z, y, x, 0]`. Truncation,
   fraction, midpoint, clip, convergence test (one compare + `movemask`),
-  bounds test and the rounding for the mask lookup are packed; the flat
+  border clip of the endpoint and the rounding for the mask lookup are
+  packed; the flat
   offsets are formed in general-purpose registers from three extracted lanes.
 - 3D interpolation keeps the nested-lerp association order of the scalar
   kernel (fused `lo + f*(hi-lo)`, fused midpoint, unfused position update),
@@ -754,6 +757,21 @@ was the larger lever.
 
 Kept so these avenues are not blindly re-attempted.
 
+- **Convergence at the array border** (2026-12-16, rejected). Since the
+  endpoint is clipped at the array border instead of freezing the particle,
+  the convergence test on `|dt·step|` never passes for a particle that outward
+  flow pushes against the border, so it runs all `n_iter` steps. We tried a
+  test on the move after the clip: the original test first, then, only if a
+  lane was clipped, `|proposed - pos|` for the clipped lanes (results bitwise
+  identical to a full blend, because a clipped lane always moves less than
+  `|dt·step|`). Profile-build step counts with the default parameters
+  (`n_iter=50`, `dt=0.2`, `tol=0.005`): about 94 % of the particles reach
+  `n_iter` anyway, and the fix saves only 0.1-0.3 % of the steps (0.7 % with
+  `dt=1`), also on the `border3d` / `border2d` cases (the fixtures with a sixth
+  cut from every face). PR #80 vs the freeze-at-border `main` was within noise
+  on all four fixture/border cases. The extra compare, `movemask` and branch
+  per step cost +7 % on the 2D FMA kernel (3D within noise), so the gain does
+  not pay for the hot-loop cost.
 - **`target_clones` autovectorization SIMD** (earlier, rolled back) — the AVX2
   clone emitted only scalar FMA (gcc judged the 8-corner gather unprofitable) and
   regressed 8T from icache pressure of three inlined clones.
